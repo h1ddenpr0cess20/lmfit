@@ -165,7 +165,7 @@ class App(ttk.Frame):
             self.refresh_models()
 
     # ---- running ----
-    def _options(self):
+    def _collect_options(self):
         g = lambda k: self.v[k].get().strip() or None
         try:
             extra = shlex.split(self.v["extra"].get())
@@ -181,7 +181,7 @@ class App(ttk.Frame):
 
     def run(self):
         try:
-            o = self._options()
+            o = self._collect_options()
         except LmfitError as e:
             messagebox.showerror("lmfit", str(e))
             return
