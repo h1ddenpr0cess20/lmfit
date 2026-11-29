@@ -74,6 +74,19 @@ class Tests(unittest.TestCase):
         with self.assertRaises(LmfitError):
             resolve_model("nope", str(self.d))
 
+    def test_no_duplicate_models(self):
+        import json
+        from unittest import mock
+        from lmfit.models import list_models, lmstudio_model_dirs
+        models = self.d / ".lmstudio" / "models"
+        (models / "org").mkdir(parents=True)
+        make_gguf(models / "org" / "a.gguf", "demo", 2, [])
+        # settings.json points at the same folder as the default location
+        (self.d / ".lmstudio" / "settings.json").write_text(json.dumps({"downloadsFolder": str(models)}))
+        with mock.patch("pathlib.Path.home", return_value=self.d):
+            self.assertEqual(len(lmstudio_model_dirs()), 1)
+            self.assertEqual([k for k, _ in list_models()], ["org/a.gguf"])
+
 
 if __name__ == "__main__":
     unittest.main()

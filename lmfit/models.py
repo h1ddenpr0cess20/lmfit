@@ -17,7 +17,12 @@ def lmstudio_model_dirs():
     except Exception:
         pass
     dirs += [home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models"]
-    return [d for d in dirs if d.is_dir()]
+    out, seen = [], set()
+    for d in dirs:  # the settings folder is usually the same as ~/.lmstudio/models
+        if d.is_dir() and d.resolve() not in seen:
+            seen.add(d.resolve())
+            out.append(d)
+    return out
 
 
 def _is_primary_gguf(f):
@@ -30,12 +35,13 @@ def _is_primary_gguf(f):
 def list_models(models_dir=None):
     """Return [(relative_key, path)] for every model in the LM Studio models folder(s)."""
     dirs = [Path(models_dir)] if models_dir else lmstudio_model_dirs()
-    found = []
+    found, seen = [], set()
     for d in dirs:
         if not d.is_dir():
             continue
         for f in d.rglob("*.gguf"):
-            if _is_primary_gguf(f):
+            if _is_primary_gguf(f) and f.resolve() not in seen:
+                seen.add(f.resolve())
                 found.append((str(f.relative_to(d)).replace("\\", "/"), f))
     found.sort(key=lambda x: x[0].lower())
     return found
