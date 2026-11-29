@@ -5,6 +5,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from .errors import LmfitError
@@ -107,7 +108,12 @@ def find_fit_command(explicit):
     return None, [], checked
 
 
-def run_fit(prefix, model_path, o, extra=()):
+class Cancelled(LmfitError):
+    """The user cancelled a running fit."""
+
+
+def run_fit(prefix, model_path, o, extra=(), on_log=None, cancel=None):
+    """Run the fit. `on_log(line)` gets llama.cpp's log live; set `cancel` (a threading.Event) to stop it."""
     # Pass only what the user asked for; everything else is llama.cpp's own default,
     # so this is exactly `llama serve --fit on` with the same arguments.
     cmd = prefix + ["-m", str(Path(model_path).resolve())]
@@ -118,11 +124,43 @@ def run_fit(prefix, model_path, o, extra=()):
     if o.ctx:
         cmd += ["-c", str(o.ctx)]
     cmd += list(extra)
-    r = subprocess.run(cmd, capture_output=True, text=True, cwd=str(Path(prefix[0]).parent))
-    log = r.stderr
-    lines = [l for l in r.stdout.splitlines() if l.strip()]
-    if r.returncode != 0 or not lines:
-        raise LmfitError(f"llama.cpp fit failed (exit code {r.returncode}). Its log:\n{log.strip()}")
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            errors="replace", cwd=str(Path(prefix[0]).parent))
+    log_lines, out_lines = [], []
+
+    def pump(stream, sink, live):
+        for line in stream:
+            sink.append(line.rstrip("\n"))
+            if live and on_log:
+                on_log(line.rstrip("\n"))
+
+    threads = [threading.Thread(target=pump, args=(proc.stderr, log_lines, True), daemon=True),
+               threading.Thread(target=pump, args=(proc.stdout, out_lines, False), daemon=True)]
+    for t in threads:
+        t.start()
+    while proc.poll() is None:
+        if cancel is not None and cancel.is_set():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            proc.stdout.close()
+            proc.stderr.close()
+            raise Cancelled("Cancelled.")
+        try:
+            proc.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+    for t in threads:
+        t.join(timeout=5)
+    proc.stdout.close()
+    proc.stderr.close()
+    log = "\n".join(log_lines)
+    lines = [l for l in out_lines if l.strip()]
+    if proc.returncode != 0 or not lines:
+        raise LmfitError(f"llama.cpp fit failed (exit code {proc.returncode}). Its log:\n{log.strip()}")
     return cmd, lines[-1].strip(), log
 
 

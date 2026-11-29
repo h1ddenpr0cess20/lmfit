@@ -29,7 +29,7 @@ Or run without installing, from the repo folder: `python -m lmfit ...`
 lmfit --gui
 ```
 
-Pick a model from your LM Studio library (or browse to a `.gguf`), set any options you changed in LM Studio, and press **Run fit**. The result shows the three load settings, the llama.cpp log, and any notes. **Copy lms command** and **Apply (lms load)** are available once a fit finishes.
+Pick a model from your LM Studio library (or browse to a `.gguf`), set any options you changed in LM Studio, and press **Run fit**. The result shows the three load settings, the llama.cpp log, and any notes. llama.cpp's log streams in live, and **Cancel** stops a running fit. If LM Studio has models loaded, you're offered to unload them first. Settings are remembered between runs, and you can save named **presets** (stored in `~/.config/lmfit/config.json`, or the platform equivalent). **Copy lms command** and **Apply (lms load)** are available once a fit finishes.
 
 ## Command line
 
@@ -52,6 +52,8 @@ By default it passes nothing extra, so the result is exactly a plain `llama serv
 
 `--fit-target` (MiB to keep free per GPU, default 1024) and `--fit-ctx` (minimum context, default 4096) work exactly as in llama.cpp. Anything after `--` goes straight to `llama fit-params`. `--json` prints machine-readable output.
 
+`--unload` unloads all models in LM Studio first (without it, lmfit warns if any are loaded). If the model has a vision projector (`mmproj*.gguf`), its size is added to the first GPU's fit target automatically; `--no-mmproj` turns that off.
+
 `--apply` runs `lms load` with the context length and GPU offload. `lms` has no flag for the MoE slider, so set that one in the load dialog.
 
 ## Use as a library
@@ -71,10 +73,12 @@ print(r.context_length, r.gpu_offload_layers, r.moe_layers_on_cpu)
 | `lmfit/models.py` | finding models in LM Studio's folder |
 | `lmfit/llama.py` | locating and running `llama fit-params` |
 | `lmfit/translate.py` | llama.cpp args to LM Studio settings |
+| `lmfit/lms.py` | `lms ps` / `lms unload` helpers |
+| `lmfit/config.py` | saved settings and presets |
 | `lmfit/core.py` | `FitOptions`, `FitResult`, `run_fit_for_model` |
 | `lmfit/cli.py`, `lmfit/gui.py` | the two front ends |
 
-Run the tests with `python -m unittest discover -s tests`.
+Run the tests with `python -m unittest discover -s tests -t .` (they use a fake `llama` binary; the GUI smoke test is skipped without Tkinter or a display).
 
 ## Where LM Studio can't match llama.cpp exactly
 
@@ -83,5 +87,5 @@ These are the only places the result can differ from `--fit on`. The tool prints
 - **MoE slider direction.** llama.cpp moves the experts of the *last* layers to the CPU. LM Studio's slider moves the *first* N. The memory is the same because expert layers are the same size. lmfit skips layers with no experts (like the leading dense layers in DeepSeek/GLM) when it counts N.
 - **Split layers.** llama.cpp can split one boundary layer partway. LM Studio only moves whole layers, so lmfit rounds that layer toward the CPU.
 - **Multiple GPUs.** llama.cpp sets an exact per-GPU split (`-ts`). LM Studio uses its own split strategy.
-- **Vision models.** llama.cpp's fit doesn't count the `mmproj` file either. If LM Studio puts it on the GPU, add its size to the fit target.
+- **Vision models.** llama.cpp's fit doesn't count the `mmproj` file, so lmfit adds its size to the first GPU's fit target (disable with `--no-mmproj`). If LM Studio keeps the projector off the GPU, this is slightly conservative.
 - **Version.** LM Studio bundles its own llama.cpp build, so sizes may differ slightly from your downloaded release.

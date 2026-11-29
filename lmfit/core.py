@@ -1,5 +1,6 @@
 """High-level API: resolve a model, run llama.cpp's fit, translate to LM Studio settings."""
 
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
@@ -26,6 +27,7 @@ class FitOptions:
     ubatch: Optional[int] = None
     models_dir: Optional[str] = None
     extra: List[str] = field(default_factory=list)
+    include_mmproj: bool = True
 
 
 @dataclass
@@ -68,7 +70,26 @@ def build_lms_command(model_ref, gpu_layers, n_layer, context_length):
     return ["lms", "load", model_ref, "--gpu", gpu, "--context-length", str(context_length), "-y"]
 
 
-def run_fit_for_model(o: FitOptions) -> FitResult:
+def find_mmproj(model_path):
+    """Largest mmproj*.gguf next to the model, or None."""
+    files = sorted(Path(model_path).parent.glob("mmproj*.gguf"), key=lambda f: f.stat().st_size)
+    return files[-1] if files else None
+
+
+def target_with_mmproj(fit_target, mmproj_bytes, n_gpus=1):
+    """Add the projector's size (MiB) to the first device's fit target (llama.cpp default is 1024).
+
+    A single value applies to every GPU in llama.cpp, so it is spread out first.
+    """
+    extra = -(-mmproj_bytes // (1024 * 1024))
+    parts = [p.strip() for p in str(fit_target).split(",")] if fit_target else ["1024"]
+    if len(parts) == 1:
+        parts = parts * max(1, n_gpus)
+    parts[0] = str(int(parts[0]) + extra)
+    return ",".join(parts)
+
+
+def run_fit_for_model(o: FitOptions, on_log=None, cancel=None) -> FitResult:
     if not o.model:
         raise LmfitError("No model selected.")
     path, model_key = resolve_model(o.model, o.models_dir)
@@ -87,12 +108,23 @@ def run_fit_for_model(o: FitOptions) -> FitResult:
             "Find it with:  command -v llama   (or `which -a llama` to see every copy)")
 
     layout = Layout(path)
-    cmd, line, log = run_fit(fit_cmd, path, o, o.extra)
+    notes_pre = []
+    mmproj = find_mmproj(path)
+    if mmproj is not None:
+        if o.include_mmproj:
+            try:
+                o = dataclasses.replace(o, fit_target=target_with_mmproj(o.fit_target, mmproj.stat().st_size, len(gpus)))
+                notes_pre.append(f"Vision projector {mmproj.name} found: its size was added to the fit target "
+                                 f"on the first GPU (--fit-target {o.fit_target}).")
+            except ValueError:
+                notes_pre.append("Vision projector found, but --fit-target isn't plain MiB numbers, "
+                                 "so its size was not added.")
+        else:
+            notes_pre.append("This model has a vision projector (mmproj) that was not counted in the fit.")
+    cmd, line, log = run_fit(fit_cmd, path, o, o.extra, on_log=on_log, cancel=cancel)
     fit = parse_fit_args(line)
     lm, notes = translate(fit, layout)
-    if list(path.parent.glob("mmproj*.gguf")):
-        notes.append("This model has a vision projector (mmproj). llama.cpp's fit doesn't count it either; "
-                     "if LM Studio loads it on the GPU, add its file size to the fit target.")
+    notes = notes_pre + notes
     fit_log = [l for l in log.splitlines() if "llama_params_fit" in l or "memory breakdown" in l]
     lms = build_lms_command(model_key or str(path), lm["gpu_offload_layers"], layout.n_layer,
                             lm["context_length"])

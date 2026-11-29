@@ -3,11 +3,11 @@
 import argparse
 import json
 import shlex
-import shutil
 import subprocess
 import sys
 
 from .core import FitOptions, run_fit_for_model
+from . import lms
 from .errors import LmfitError
 
 
@@ -35,6 +35,10 @@ def build_parser():
     ap.add_argument("--batch", type=int, help="same as llama.cpp -b")
     ap.add_argument("--ubatch", type=int, help="same as llama.cpp -ub")
     ap.add_argument("--models-dir", help="LM Studio models folder (default: auto)")
+    ap.add_argument("--no-mmproj", action="store_true",
+                    help="don't add a vision projector's size to the fit target")
+    ap.add_argument("--unload", action="store_true",
+                    help="unload all models in LM Studio first (the fit needs free GPU memory)")
     ap.add_argument("--apply", action="store_true", help="load the model in LM Studio with 'lms load'")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
     return ap
@@ -44,7 +48,7 @@ def options_from_args(a, extra):
     return FitOptions(model=a.model, llama_bin=a.llama_bin, fit_target=a.fit_target, fit_ctx=a.fit_ctx,
                       ctx=a.ctx, flash_attn=a.flash_attn, cache_type_k=a.cache_type_k,
                       cache_type_v=a.cache_type_v, batch=a.batch, ubatch=a.ubatch,
-                      models_dir=a.models_dir, extra=extra)
+                      models_dir=a.models_dir, extra=extra, include_mmproj=not a.no_mmproj)
 
 
 def format_report(r, o):
@@ -94,6 +98,14 @@ def main(argv=None):
         return gui_main(options_from_args(a, extra))
 
     o = options_from_args(a, extra)
+    loaded = lms.loaded_models()
+    if loaded:
+        if a.unload:
+            ok, out = lms.unload_all()
+            print("Unloaded: " + ", ".join(loaded) if ok else f"Couldn't unload models: {out}", file=sys.stderr)
+        else:
+            print("WARNING: LM Studio has models loaded (" + ", ".join(loaded) + "). They use GPU memory, so the "
+                  "fit will come out too small. Unload them first, or pass --unload.", file=sys.stderr)
     try:
         r = run_fit_for_model(o)
     except LmfitError as e:
@@ -110,7 +122,7 @@ def main(argv=None):
         print(format_report(r, o))
 
     if a.apply:
-        if not shutil.which("lms"):
+        if not lms.have_lms():
             sys.exit("'lms' not found. Open LM Studio once, or run: npx lmstudio install-cli")
         if r.moe_layers_on_cpu:
             print("\nNOTE: set the MoE slider in LM Studio first; 'lms load' can't pass it.")

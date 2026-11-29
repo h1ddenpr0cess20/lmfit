@@ -8,8 +8,10 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from . import config, lms
 from .core import FitOptions, run_fit_for_model
 from .errors import LmfitError
+from .llama import Cancelled
 from .models import list_models
 
 CACHE_TYPES = ["", "f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"]
@@ -33,16 +35,23 @@ class App(ttk.Frame):
         master.columnconfigure(0, weight=1)
         master.rowconfigure(0, weight=1)
         self.columnconfigure(1, weight=1)
-        self.rowconfigure(3, weight=1)
+        self.rowconfigure(4, weight=1)
         self.q = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.cfg = config.load()
+        self.mmproj = tk.BooleanVar(value=True)
+        self.preset = tk.StringVar()
         self.result = None
         self.models = []
         self.v = {k: tk.StringVar() for k in
                   ("model", "models_dir", "llama_bin", "fit_target", "fit_ctx", "ctx", "flash_attn",
                    "cache_k", "cache_v", "batch", "ubatch", "extra")}
         self._build()
-        if initial:
+        if initial and initial.model:
             self._load_initial(initial)
+        elif self.cfg.get("last"):
+            self._load_initial(config.options_from_dict(self.cfg["last"]))
+        master.protocol("WM_DELETE_WINDOW", self._close)
         self.refresh_models()
         self.after(100, self._poll)
 
@@ -60,6 +69,17 @@ class App(ttk.Frame):
         r += 1
         ttk.Label(self, text="Unload all models in LM Studio first: the fit measures memory that is free right now.",
                   foreground="#666").grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        r += 1
+        pf = ttk.Frame(self)
+        pf.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+        ttk.Label(pf, text="Preset").pack(side="left")
+        self.preset_box = ttk.Combobox(pf, textvariable=self.preset, width=24)
+        self.preset_box.pack(side="left", padx=4)
+        self.preset_box.bind("<<ComboboxSelected>>", lambda e: self.load_preset())
+        ttk.Button(pf, text="Save", command=self.save_preset).pack(side="left")
+        ttk.Button(pf, text="Delete", command=self.delete_preset).pack(side="left", padx=4)
+        self._refresh_presets()
 
         r += 1
         opts = ttk.LabelFrame(self, text="Match your LM Studio settings (blank = llama.cpp default)", padding=8)
@@ -88,6 +108,9 @@ class App(ttk.Frame):
         ttk.Label(opts, text="Extra llama.cpp args").grid(row=row, column=0, sticky="w")
         ttk.Entry(opts, textvariable=self.v["extra"]).grid(row=row, column=1, columnspan=3, sticky="ew", pady=2)
         row += 1
+        ttk.Checkbutton(opts, text="Count vision projector (mmproj) in the fit", variable=self.mmproj).grid(
+            row=row, column=0, columnspan=4, sticky="w")
+        row += 1
         ttk.Label(opts, text="llama binary").grid(row=row, column=0, sticky="w")
         ttk.Entry(opts, textvariable=self.v["llama_bin"]).grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
         ttk.Button(opts, text="Browse…", command=self.browse_llama).grid(row=row, column=3, sticky="w", padx=4)
@@ -104,6 +127,8 @@ class App(ttk.Frame):
         self.rowconfigure(r, weight=1)
         self.run_btn = ttk.Button(out, text="Run fit", command=self.run)
         self.run_btn.grid(row=0, column=0, sticky="w")
+        self.cancel_btn = ttk.Button(out, text="Cancel", command=self.cancel_run, state="disabled")
+        self.cancel_btn.grid(row=0, column=0, sticky="w", padx=(80, 0))
         self.progress = ttk.Progressbar(out, mode="indeterminate", length=120)
         self.progress.grid(row=0, column=0, sticky="e")
         self.status = tk.StringVar(value="Ready.")
@@ -143,6 +168,46 @@ class App(ttk.Frame):
              "batch": o.batch or "", "ubatch": o.ubatch or "", "extra": " ".join(shlex.quote(x) for x in o.extra)}
         for k, val in m.items():
             self.v[k].set(str(val))
+        self.mmproj.set(o.include_mmproj)
+
+    # ---- presets / saved settings ----
+    def _refresh_presets(self):
+        self.preset_box["values"] = sorted(self.cfg.get("presets", {}))
+
+    def save_preset(self):
+        name = self.preset.get().strip()
+        if not name:
+            messagebox.showinfo("lmfit", "Type a preset name first.")
+            return
+        try:
+            o = self._collect_options()
+        except LmfitError as e:
+            messagebox.showerror("lmfit", str(e))
+            return
+        self.cfg.setdefault("presets", {})[name] = config.options_to_dict(o)
+        config.save(self.cfg)
+        self._refresh_presets()
+        self.status.set(f"Saved preset '{name}'.")
+
+    def load_preset(self):
+        d = self.cfg.get("presets", {}).get(self.preset.get())
+        if d:
+            self._load_initial(config.options_from_dict(d))
+
+    def delete_preset(self):
+        if self.cfg.get("presets", {}).pop(self.preset.get(), None) is not None:
+            config.save(self.cfg)
+            self._refresh_presets()
+            self.preset.set("")
+
+    def _close(self):
+        try:
+            self.cfg["last"] = config.options_to_dict(self._collect_options())
+            config.save(self.cfg)
+        except LmfitError:
+            pass
+        self.cancel_event.set()
+        self.master.destroy()
 
     def refresh_models(self):
         self.models = list_models(self.v["models_dir"].get().strip() or None)
@@ -177,7 +242,8 @@ class App(ttk.Frame):
             ctx=_opt_int(self.v["ctx"].get(), "Fixed context"), flash_attn=g("flash_attn"),
             cache_type_k=g("cache_k"), cache_type_v=g("cache_v"),
             batch=_opt_int(self.v["batch"].get(), "Batch size"),
-            ubatch=_opt_int(self.v["ubatch"].get(), "Micro-batch"), extra=extra)
+            ubatch=_opt_int(self.v["ubatch"].get(), "Micro-batch"), extra=extra,
+            include_mmproj=self.mmproj.get())
 
     def run(self):
         try:
@@ -185,30 +251,63 @@ class App(ttk.Frame):
         except LmfitError as e:
             messagebox.showerror("lmfit", str(e))
             return
+        loaded = lms.loaded_models()
+        if loaded:
+            ans = messagebox.askyesnocancel(
+                "lmfit", "LM Studio has models loaded:\n  " + "\n  ".join(loaded) +
+                "\n\nThey use GPU memory, so the fit would come out too small.\n\n"
+                "Yes: unload them and run.   No: run anyway.   Cancel: stop.")
+            if ans is None:
+                return
+            if ans:
+                ok, out = lms.unload_all()
+                if not ok:
+                    messagebox.showerror("lmfit", f"Couldn't unload models:\n{out}")
+                    return
         self.opts = o
+        self.cancel_event = cancel = threading.Event()
         self.run_btn.state(["disabled"])
+        self.cancel_btn.state(["!disabled"])
         self.apply_btn.state(["disabled"])
         self.copy_btn.state(["disabled"])
         self.progress.start(12)
-        self.status.set("")
-        self._show("Running llama.cpp fit… this can take a minute.\n")
+        self.status.set("Running…")
+        self._show("")
 
         def work():
             try:
-                self.q.put(("ok", run_fit_for_model(o)))
+                self.q.put(("ok", run_fit_for_model(o, on_log=lambda l: self.q.put(("log", l)), cancel=cancel)))
+            except Cancelled:
+                self.q.put(("cancelled", None))
             except LmfitError as e:
                 self.q.put(("err", str(e)))
             except Exception as e:  # keep the GUI alive on unexpected failures
                 self.q.put(("err", f"Unexpected error: {e!r}"))
         threading.Thread(target=work, daemon=True).start()
 
+    def cancel_run(self):
+        self.cancel_event.set()
+        self.status.set("Cancelling…")
+
+    def _append(self, line):
+        self.text.configure(state="normal")
+        self.text.insert("end", line + "\n")
+        self.text.see("end")
+        self.text.configure(state="disabled")
+
     def _poll(self):
         try:
             while True:
                 kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._append(payload)
+                    continue
                 self.progress.stop()
                 self.run_btn.state(["!disabled"])
-                if kind == "err":
+                self.cancel_btn.state(["disabled"])
+                if kind == "cancelled":
+                    self.status.set("Cancelled.")
+                elif kind == "err":
                     self.status.set("Failed.")
                     self._show(payload)
                 elif kind == "ok_text":
