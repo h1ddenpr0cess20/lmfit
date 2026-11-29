@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lmfit"
+version = "0.2.0"
+description = "Run llama.cpp's real `--fit on` and turn the result into LM Studio load settings"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[project.scripts]
+lmfit = "lmfit.cli:main"
+
+[project.gui-scripts]
+lmfit-gui = "lmfit.gui:main"
+
+[tool.setuptools]
+packages = ["lmfit"]

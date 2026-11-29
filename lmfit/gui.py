@@ -1,0 +1,278 @@
+"""Tkinter GUI (standard library only)."""
+
+import queue
+import shlex
+import shutil
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from .core import FitOptions, run_fit_for_model
+from .errors import LmfitError
+from .models import list_models
+
+CACHE_TYPES = ["", "f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"]
+
+
+def _opt_int(s, label):
+    s = s.strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        raise LmfitError(f"{label} must be a whole number.")
+
+
+class App(ttk.Frame):
+    def __init__(self, master, initial=None):
+        super().__init__(master, padding=10)
+        self.master.title("lmfit: llama.cpp --fit for LM Studio")
+        self.grid(sticky="nsew")
+        master.columnconfigure(0, weight=1)
+        master.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(3, weight=1)
+        self.q = queue.Queue()
+        self.result = None
+        self.models = []
+        self.v = {k: tk.StringVar() for k in
+                  ("model", "models_dir", "llama_bin", "fit_target", "fit_ctx", "ctx", "flash_attn",
+                   "cache_k", "cache_v", "batch", "ubatch", "extra")}
+        self._build()
+        if initial:
+            self._load_initial(initial)
+        self.refresh_models()
+        self.after(100, self._poll)
+
+    # ---- layout ----
+    def _build(self):
+        r = 0
+        ttk.Label(self, text="Model").grid(row=r, column=0, sticky="w")
+        self.model_box = ttk.Combobox(self, textvariable=self.v["model"])
+        self.model_box.grid(row=r, column=1, sticky="ew", padx=4, pady=2)
+        bf = ttk.Frame(self)
+        bf.grid(row=r, column=2, sticky="e")
+        ttk.Button(bf, text="Browse…", command=self.browse_model).pack(side="left")
+        ttk.Button(bf, text="Refresh", command=self.refresh_models).pack(side="left", padx=(4, 0))
+
+        r += 1
+        ttk.Label(self, text="Unload all models in LM Studio first: the fit measures memory that is free right now.",
+                  foreground="#666").grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        r += 1
+        opts = ttk.LabelFrame(self, text="Match your LM Studio settings (blank = llama.cpp default)", padding=8)
+        opts.grid(row=r, column=0, columnspan=3, sticky="ew")
+        for c in (1, 3):
+            opts.columnconfigure(c, weight=1)
+        fields = [
+            ("Flash Attention", "flash_attn", ["", "on", "off", "auto"], "Flash Attention"),
+            ("Fixed context (--ctx)", "ctx", None, "Context Length"),
+            ("K cache type", "cache_k", CACHE_TYPES, "K Cache Quantization"),
+            ("V cache type", "cache_v", CACHE_TYPES, "V Cache Quantization"),
+            ("Batch size", "batch", None, "Evaluation Batch Size"),
+            ("Micro-batch (ubatch)", "ubatch", None, ""),
+            ("Fit target (MiB per GPU)", "fit_target", None, ""),
+            ("Min context (--fit-ctx)", "fit_ctx", None, ""),
+        ]
+        for i, (label, key, choices, _) in enumerate(fields):
+            row, col = divmod(i, 2)
+            ttk.Label(opts, text=label).grid(row=row, column=col * 2, sticky="w", padx=(0, 4), pady=2)
+            if choices is not None:
+                w = ttk.Combobox(opts, textvariable=self.v[key], values=choices, state="readonly", width=12)
+            else:
+                w = ttk.Entry(opts, textvariable=self.v[key], width=14)
+            w.grid(row=row, column=col * 2 + 1, sticky="ew", padx=(0, 12), pady=2)
+        row = len(fields) // 2
+        ttk.Label(opts, text="Extra llama.cpp args").grid(row=row, column=0, sticky="w")
+        ttk.Entry(opts, textvariable=self.v["extra"]).grid(row=row, column=1, columnspan=3, sticky="ew", pady=2)
+        row += 1
+        ttk.Label(opts, text="llama binary").grid(row=row, column=0, sticky="w")
+        ttk.Entry(opts, textvariable=self.v["llama_bin"]).grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
+        ttk.Button(opts, text="Browse…", command=self.browse_llama).grid(row=row, column=3, sticky="w", padx=4)
+        row += 1
+        ttk.Label(opts, text="Models folder").grid(row=row, column=0, sticky="w")
+        ttk.Entry(opts, textvariable=self.v["models_dir"]).grid(row=row, column=1, columnspan=2, sticky="ew", pady=2)
+        ttk.Button(opts, text="Browse…", command=self.browse_models_dir).grid(row=row, column=3, sticky="w", padx=4)
+
+        r += 1
+        out = ttk.Frame(self)
+        out.grid(row=r, column=0, columnspan=3, sticky="nsew", pady=8)
+        out.columnconfigure(0, weight=1)
+        out.rowconfigure(1, weight=1)
+        self.rowconfigure(r, weight=1)
+        self.run_btn = ttk.Button(out, text="Run fit", command=self.run)
+        self.run_btn.grid(row=0, column=0, sticky="w")
+        self.progress = ttk.Progressbar(out, mode="indeterminate", length=120)
+        self.progress.grid(row=0, column=0, sticky="e")
+        self.status = tk.StringVar(value="Ready.")
+        ttk.Label(out, textvariable=self.status).grid(row=0, column=0)
+
+        self.cards = ttk.LabelFrame(out, text="LM Studio load settings", padding=8)
+        self.cards.grid(row=1, column=0, sticky="ew", pady=6)
+        self.cards.columnconfigure(1, weight=1)
+        self.big = {}
+        for i, (key, label) in enumerate([("ctx", "Context Length"), ("gpu", "GPU Offload"),
+                                          ("moe", "Force MoE weights onto CPU (layers)")]):
+            ttk.Label(self.cards, text=label).grid(row=i, column=0, sticky="w")
+            var = tk.StringVar(value="–")
+            self.big[key] = var
+            ttk.Label(self.cards, textvariable=var, font=("TkDefaultFont", 14, "bold")).grid(
+                row=i, column=1, sticky="e")
+
+        self.text = tk.Text(out, height=12, wrap="word", state="disabled")
+        self.text.grid(row=2, column=0, sticky="nsew")
+        out.rowconfigure(2, weight=1)
+        sb = ttk.Scrollbar(out, command=self.text.yview)
+        sb.grid(row=2, column=1, sticky="ns")
+        self.text["yscrollcommand"] = sb.set
+
+        ab = ttk.Frame(out)
+        ab.grid(row=3, column=0, sticky="e", pady=(6, 0))
+        self.copy_btn = ttk.Button(ab, text="Copy lms command", command=self.copy_cmd, state="disabled")
+        self.copy_btn.pack(side="left", padx=4)
+        self.apply_btn = ttk.Button(ab, text="Apply (lms load)", command=self.apply, state="disabled")
+        self.apply_btn.pack(side="left")
+
+    # ---- model picking ----
+    def _load_initial(self, o):
+        m = {"model": o.model or "", "models_dir": o.models_dir or "", "llama_bin": o.llama_bin or "",
+             "fit_target": o.fit_target or "", "fit_ctx": o.fit_ctx or "", "ctx": o.ctx or "",
+             "flash_attn": o.flash_attn or "", "cache_k": o.cache_type_k or "", "cache_v": o.cache_type_v or "",
+             "batch": o.batch or "", "ubatch": o.ubatch or "", "extra": " ".join(shlex.quote(x) for x in o.extra)}
+        for k, val in m.items():
+            self.v[k].set(str(val))
+
+    def refresh_models(self):
+        self.models = list_models(self.v["models_dir"].get().strip() or None)
+        self.model_box["values"] = [k for k, _ in self.models]
+
+    def browse_model(self):
+        p = filedialog.askopenfilename(title="Choose a GGUF", filetypes=[("GGUF", "*.gguf"), ("All", "*")])
+        if p:
+            self.v["model"].set(p)
+
+    def browse_llama(self):
+        p = filedialog.askopenfilename(title="Choose the llama binary")
+        if p:
+            self.v["llama_bin"].set(p)
+
+    def browse_models_dir(self):
+        p = filedialog.askdirectory(title="LM Studio models folder")
+        if p:
+            self.v["models_dir"].set(p)
+            self.refresh_models()
+
+    # ---- running ----
+    def _options(self):
+        g = lambda k: self.v[k].get().strip() or None
+        try:
+            extra = shlex.split(self.v["extra"].get())
+        except ValueError as e:
+            raise LmfitError(f"Extra args: {e}")
+        return FitOptions(
+            model=g("model") or "", llama_bin=g("llama_bin"), models_dir=g("models_dir"),
+            fit_target=g("fit_target"), fit_ctx=_opt_int(self.v["fit_ctx"].get(), "Min context"),
+            ctx=_opt_int(self.v["ctx"].get(), "Fixed context"), flash_attn=g("flash_attn"),
+            cache_type_k=g("cache_k"), cache_type_v=g("cache_v"),
+            batch=_opt_int(self.v["batch"].get(), "Batch size"),
+            ubatch=_opt_int(self.v["ubatch"].get(), "Micro-batch"), extra=extra)
+
+    def run(self):
+        try:
+            o = self._options()
+        except LmfitError as e:
+            messagebox.showerror("lmfit", str(e))
+            return
+        self.opts = o
+        self.run_btn.state(["disabled"])
+        self.apply_btn.state(["disabled"])
+        self.copy_btn.state(["disabled"])
+        self.progress.start(12)
+        self.status.set("")
+        self._show("Running llama.cpp fit… this can take a minute.\n")
+
+        def work():
+            try:
+                self.q.put(("ok", run_fit_for_model(o)))
+            except LmfitError as e:
+                self.q.put(("err", str(e)))
+            except Exception as e:  # keep the GUI alive on unexpected failures
+                self.q.put(("err", f"Unexpected error: {e!r}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                self.progress.stop()
+                self.run_btn.state(["!disabled"])
+                if kind == "err":
+                    self.status.set("Failed.")
+                    self._show(payload)
+                elif kind == "ok_text":
+                    self.status.set("Loaded.")
+                    messagebox.showinfo("lmfit", payload)
+                else:
+                    self._done(payload)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _done(self, r):
+        from .cli import format_report
+        self.result = r
+        self.status.set("Done.")
+        self.big["ctx"].set(str(r.context_length))
+        self.big["gpu"].set(f"{r.gpu_offload_layers} / {r.n_layer}")
+        self.big["moe"].set(str(r.moe_layers_on_cpu) if r.is_moe else "n/a (dense model)")
+        header = f"Using {r.llama_bin}\nGPU(s): " + "; ".join(r.gpus) + "\n\n"
+        self._show(header + format_report(r, self.opts))
+        self.copy_btn.state(["!disabled"])
+        self.apply_btn.state(["!disabled"])
+
+    def _show(self, s):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", s)
+        self.text.configure(state="disabled")
+
+    def copy_cmd(self):
+        if self.result:
+            self.clipboard_clear()
+            self.clipboard_append(" ".join(shlex.quote(c) for c in self.result.lms_command))
+            self.status.set("Copied.")
+
+    def apply(self):
+        r = self.result
+        if not r:
+            return
+        if not shutil.which("lms"):
+            messagebox.showerror("lmfit", "'lms' not found. Open LM Studio once, or run: npx lmstudio install-cli")
+            return
+        msg = "Load the model in LM Studio with these settings?"
+        if r.moe_layers_on_cpu:
+            msg += "\n\nlms load can't set the MoE slider; set it in LM Studio's load dialog."
+        if not messagebox.askyesno("lmfit", msg):
+            return
+        self.status.set("Loading…")
+
+        threading.Thread(target=self._apply_worker, args=(r,), daemon=True).start()
+
+    def _apply_worker(self, r):
+        p = subprocess.run(r.lms_command, capture_output=True, text=True)
+        out = (p.stdout + p.stderr).strip()
+        self.q.put(("err" if p.returncode else "ok_text",
+                    out or f"lms exited with code {p.returncode}"))
+
+
+def main(initial=None):
+    try:
+        root = tk.Tk()
+    except tk.TclError as e:
+        raise SystemExit(f"Can't open a window ({e}). Use the command line instead: lmfit <model>")
+    root.geometry("760x720")
+    App(root, initial)
+    root.mainloop()
+    return 0
