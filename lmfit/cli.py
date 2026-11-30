@@ -9,6 +9,7 @@ import sys
 from .core import FitOptions, run_fit_for_model
 from . import lms
 from .errors import LmfitError
+from .report import settings_rows, summary_line
 
 
 def build_parser():
@@ -55,21 +56,10 @@ def format_report(r, o):
     out = []
     if r.fit_log:
         out += r.fit_log + [""]
-    out.append(f"{r.model_name}  ({r.arch}, {r.n_layer} layers, {'MoE' if r.is_moe else 'dense'})")
-    out.append(f"llama.cpp --fit result: {r.llama_cpp_fit}\n")
-    out += ["LM Studio load settings", "-----------------------",
-            f"  Context Length ............................ {r.context_length}",
-            f"  GPU Offload ............................... {r.gpu_offload_layers} / {r.n_layer}"]
-    if r.is_moe:
-        out.append("  Number of layers for which to force\n"
-                   f"    MoE weights onto CPU .................... {r.moe_layers_on_cpu}")
-    if o.flash_attn:
-        out.append(f"  Flash Attention ........................... {o.flash_attn}")
-    if o.cache_type_k or o.cache_type_v:
-        out.append(f"  K / V Cache Quantization .................. {o.cache_type_k or 'f16'} / {o.cache_type_v or 'f16'}")
-    if o.batch:
-        out.append(f"  Evaluation Batch Size ..................... {o.batch}")
-    out.append("\n  Any setting you didn't pass uses llama.cpp's default, same as a plain --fit on.")
+    out += [summary_line(r), f"llama.cpp --fit result: {r.llama_cpp_fit}\n",
+            "LM Studio load settings", "-----------------------"]
+    for row in settings_rows(r, o):
+        out.append(f"  {row.label} ".ljust(36, ".") + f" {row.value}" + (f"  ({row.hint})" if row.hint else ""))
     out += [f"\n  Note: {n}" for n in r.notes]
     out.append("\n  CLI: " + " ".join(shlex.quote(c) for c in r.lms_command))
     if r.moe_layers_on_cpu:

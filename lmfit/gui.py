@@ -12,6 +12,7 @@ from . import config, lms
 from .core import FitOptions, run_fit_for_model
 from .errors import LmfitError
 from .llama import Cancelled
+from .report import settings_rows, settings_text, summary_line
 from .models import list_models
 
 CACHE_TYPES = ["", "f32", "f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"]
@@ -123,7 +124,6 @@ class App(ttk.Frame):
         out = ttk.Frame(self)
         out.grid(row=r, column=0, columnspan=3, sticky="nsew", pady=8)
         out.columnconfigure(0, weight=1)
-        out.rowconfigure(1, weight=1)
         self.rowconfigure(r, weight=1)
         self.run_btn = ttk.Button(out, text="Run fit", command=self.run)
         self.run_btn.grid(row=0, column=0, sticky="w")
@@ -134,27 +134,38 @@ class App(ttk.Frame):
         self.status = tk.StringVar(value="Ready.")
         ttk.Label(out, textvariable=self.status).grid(row=0, column=0)
 
-        self.cards = ttk.LabelFrame(out, text="LM Studio load settings", padding=8)
-        self.cards.grid(row=1, column=0, sticky="ew", pady=6)
+        # result panel
+        self.summary = tk.StringVar()
+        ttk.Label(out, textvariable=self.summary, foreground="#555").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.gpu_line = tk.StringVar()
+        ttk.Label(out, textvariable=self.gpu_line, foreground="#555", wraplength=700).grid(row=2, column=0, sticky="w")
+        self.cards = ttk.LabelFrame(out, text="Enter these in LM Studio's load dialog", padding=8)
         self.cards.columnconfigure(1, weight=1)
-        self.big = {}
-        for i, (key, label) in enumerate([("ctx", "Context Length"), ("gpu", "GPU Offload"),
-                                          ("moe", "Force MoE weights onto CPU (layers)")]):
-            ttk.Label(self.cards, text=label).grid(row=i, column=0, sticky="w")
-            var = tk.StringVar(value="–")
-            self.big[key] = var
-            ttk.Label(self.cards, textvariable=var, font=("TkDefaultFont", 14, "bold")).grid(
-                row=i, column=1, sticky="e")
+        self.cards.grid(row=3, column=0, sticky="ew", pady=6)
+        self.cards.grid_remove()
+        self.notes_frame = ttk.Frame(out)
+        self.notes_frame.grid(row=4, column=0, sticky="ew")
 
-        self.text = tk.Text(out, height=12, wrap="word", state="disabled")
-        self.text.grid(row=2, column=0, sticky="nsew")
-        out.rowconfigure(2, weight=1)
-        sb = ttk.Scrollbar(out, command=self.text.yview)
-        sb.grid(row=2, column=1, sticky="ns")
+        # llama.cpp log: shown while running, tucked away afterwards
+        self.log_open = tk.BooleanVar(value=False)
+        self.log_toggle = ttk.Checkbutton(out, text="Show llama.cpp log", variable=self.log_open,
+                                          command=self._sync_log)
+        self.log_toggle.grid(row=5, column=0, sticky="w")
+        self.log_frame = ttk.Frame(out)
+        self.log_frame.columnconfigure(0, weight=1)
+        self.log_frame.rowconfigure(0, weight=1)
+        self.text = tk.Text(self.log_frame, height=10, wrap="word", state="disabled")
+        self.text.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(self.log_frame, command=self.text.yview)
+        sb.grid(row=0, column=1, sticky="ns")
         self.text["yscrollcommand"] = sb.set
+        out.rowconfigure(1, weight=0)
+        out.rowconfigure(6, weight=1)
 
         ab = ttk.Frame(out)
-        ab.grid(row=3, column=0, sticky="e", pady=(6, 0))
+        ab.grid(row=7, column=0, sticky="e", pady=(6, 0))
+        self.copy_set_btn = ttk.Button(ab, text="Copy settings", command=self.copy_settings, state="disabled")
+        self.copy_set_btn.pack(side="left")
         self.copy_btn = ttk.Button(ab, text="Copy lms command", command=self.copy_cmd, state="disabled")
         self.copy_btn.pack(side="left", padx=4)
         self.apply_btn = ttk.Button(ab, text="Apply (lms load)", command=self.apply, state="disabled")
@@ -270,9 +281,13 @@ class App(ttk.Frame):
         self.cancel_btn.state(["!disabled"])
         self.apply_btn.state(["disabled"])
         self.copy_btn.state(["disabled"])
+        self.copy_set_btn.state(["disabled"])
         self.progress.start(12)
         self.status.set("Running…")
+        self._clear_result()
         self._show("")
+        self.log_open.set(True)
+        self._sync_log()
 
         def work():
             try:
@@ -303,6 +318,7 @@ class App(ttk.Frame):
                     self._append(payload)
                     continue
                 self.progress.stop()
+                self.progress["value"] = 0
                 self.run_btn.state(["!disabled"])
                 self.cancel_btn.state(["disabled"])
                 if kind == "cancelled":
@@ -310,6 +326,8 @@ class App(ttk.Frame):
                 elif kind == "err":
                     self.status.set("Failed.")
                     self._show(payload)
+                    self.log_open.set(True)
+                    self._sync_log()
                 elif kind == "ok_text":
                     self.status.set("Loaded.")
                     messagebox.showinfo("lmfit", payload)
@@ -319,17 +337,51 @@ class App(ttk.Frame):
             pass
         self.after(100, self._poll)
 
+    def _sync_log(self):
+        if self.log_open.get():
+            self.log_frame.grid(row=6, column=0, sticky="nsew")
+        else:
+            self.log_frame.grid_remove()
+
+    def _clear_result(self):
+        self.summary.set("")
+        self.gpu_line.set("")
+        self.cards.grid_remove()
+        for w in self.notes_frame.winfo_children():
+            w.destroy()
+
     def _done(self, r):
-        from .cli import format_report
         self.result = r
         self.status.set("Done.")
-        self.big["ctx"].set(str(r.context_length))
-        self.big["gpu"].set(f"{r.gpu_offload_layers} / {r.n_layer}")
-        self.big["moe"].set(str(r.moe_layers_on_cpu) if r.is_moe else "n/a (dense model)")
-        header = f"Using {r.llama_bin}\nGPU(s): " + "; ".join(r.gpus) + "\n\n"
-        self._show(header + format_report(r, self.opts))
+        self.summary.set(summary_line(r))
+        self.gpu_line.set(f"Fitted on {'; '.join(r.gpus)}")
+        for w in self.cards.winfo_children():
+            w.destroy()
+        for i, row in enumerate(settings_rows(r, self.opts)):
+            dim = "" if row.matched else "#888"
+            ttk.Label(self.cards, text=row.label, foreground=dim).grid(row=i, column=0, sticky="w", pady=2)
+            font = ("TkDefaultFont", 13, "bold") if row.matched else ("TkDefaultFont", 10)
+            tk.Label(self.cards, text=row.value, font=font, fg=dim or None).grid(
+                row=i, column=1, sticky="e", padx=(16, 8))
+            ttk.Label(self.cards, text=row.hint, foreground="#888").grid(row=i, column=2, sticky="w")
+        self.cards.grid()
+        for n in r.notes:
+            ttk.Label(self.notes_frame, text="• " + n, wraplength=700, foreground="#7a5a00",
+                      justify="left").pack(anchor="w")
+        if r.moe_layers_on_cpu:
+            ttk.Label(self.notes_frame, text="• lms load can't set the MoE slider; set it in LM Studio's load dialog.",
+                      wraplength=700, foreground="#7a5a00").pack(anchor="w")
+        self.log_open.set(False)  # the raw log is only needed when something looks wrong
+        self._sync_log()
         self.copy_btn.state(["!disabled"])
+        self.copy_set_btn.state(["!disabled"])
         self.apply_btn.state(["!disabled"])
+
+    def copy_settings(self):
+        if self.result:
+            self.clipboard_clear()
+            self.clipboard_append(settings_text(self.result, self.opts))
+            self.status.set("Copied settings.")
 
     def _show(self, s):
         self.text.configure(state="normal")
@@ -371,7 +423,7 @@ def main(initial=None):
         root = tk.Tk()
     except tk.TclError as e:
         raise SystemExit(f"Can't open a window ({e}). Use the command line instead: lmfit <model>")
-    root.geometry("760x720")
+    root.geometry("780x820")
     App(root, initial)
     root.mainloop()
     return 0
