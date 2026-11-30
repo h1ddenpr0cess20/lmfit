@@ -29,7 +29,7 @@ Or run without installing, from the repo folder: `python -m lmfit ...`
 lmfit --gui
 ```
 
-Pick a model from your LM Studio library (or browse to a `.gguf`), set any options you changed in LM Studio, and press **Run fit**. The result shows the three load settings, the llama.cpp log, and any notes. llama.cpp's log streams in live, and **Cancel** stops a running fit. If LM Studio has models loaded, you're offered to unload them first. Settings are remembered between runs, and you can save named **presets** (stored in `~/.config/lmfit/config.json`, or the platform equivalent). **Copy lms command** and **Apply (lms load)** are available once a fit finishes.
+Pick a model from your LM Studio library (or browse to a `.gguf`), set any options you changed in LM Studio, and press **Run fit**. The result shows the three load settings, the llama.cpp log, and any notes. llama.cpp's log streams in live, and **Cancel** stops a running fit. If LM Studio has models loaded, you're offered to unload them first. There is a **Dark mode** toggle (it follows your OS setting the first time). Settings are remembered between runs, and you can save named **presets** (stored in `~/.config/lmfit/config.json`, or the platform equivalent). **Copy lms command** and **Apply (lms load)** are available once a fit finishes.
 
 ## Command line
 

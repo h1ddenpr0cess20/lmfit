@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import config, lms
+from . import config, lms, theme
 from .core import FitOptions, run_fit_for_model
 from .errors import LmfitError
 from .llama import Cancelled
@@ -40,6 +40,7 @@ class App(ttk.Frame):
         self.q = queue.Queue()
         self.cancel_event = threading.Event()
         self.cfg = config.load()
+        self.dark = tk.BooleanVar(value=self.cfg.get("dark", theme.system_prefers_dark()))
         self.mmproj = tk.BooleanVar(value=True)
         self.preset = tk.StringVar()
         self.result = None
@@ -48,6 +49,7 @@ class App(ttk.Frame):
                   ("model", "models_dir", "llama_bin", "fit_target", "fit_ctx", "ctx", "flash_attn",
                    "cache_k", "cache_v", "batch", "ubatch", "extra")}
         self._build()
+        self.apply_theme()
         if initial and initial.model:
             self._load_initial(initial)
         elif self.cfg.get("last"):
@@ -69,7 +71,7 @@ class App(ttk.Frame):
 
         r += 1
         ttk.Label(self, text="Unload all models in LM Studio first: the fit measures memory that is free right now.",
-                  foreground="#666").grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6))
+                  style="Muted.TLabel").grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6))
 
         r += 1
         pf = ttk.Frame(self)
@@ -80,6 +82,7 @@ class App(ttk.Frame):
         self.preset_box.bind("<<ComboboxSelected>>", lambda e: self.load_preset())
         ttk.Button(pf, text="Save", command=self.save_preset).pack(side="left")
         ttk.Button(pf, text="Delete", command=self.delete_preset).pack(side="left", padx=4)
+        ttk.Checkbutton(pf, text="Dark mode", variable=self.dark, command=self._toggle_theme).pack(side="right")
         self._refresh_presets()
 
         r += 1
@@ -136,9 +139,9 @@ class App(ttk.Frame):
 
         # result panel
         self.summary = tk.StringVar()
-        ttk.Label(out, textvariable=self.summary, foreground="#555").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Label(out, textvariable=self.summary, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.gpu_line = tk.StringVar()
-        ttk.Label(out, textvariable=self.gpu_line, foreground="#555", wraplength=700).grid(row=2, column=0, sticky="w")
+        ttk.Label(out, textvariable=self.gpu_line, style="Muted.TLabel", wraplength=700).grid(row=2, column=0, sticky="w")
         self.cards = ttk.LabelFrame(out, text="Enter these in LM Studio's load dialog", padding=8)
         self.cards.columnconfigure(1, weight=1)
         self.cards.grid(row=3, column=0, sticky="ew", pady=6)
@@ -337,6 +340,17 @@ class App(ttk.Frame):
             pass
         self.after(100, self._poll)
 
+    def apply_theme(self):
+        p = theme.apply(self.master, self.dark.get())
+        self.text.configure(background=p["field"], foreground=p["fg"], insertbackground=p["fg"],
+                            selectbackground=p["select"], relief="flat", highlightthickness=1,
+                            highlightbackground=p["border"], highlightcolor=p["border"])
+
+    def _toggle_theme(self):
+        self.apply_theme()
+        self.cfg["dark"] = self.dark.get()
+        config.save(self.cfg)
+
     def _sync_log(self):
         if self.log_open.get():
             self.log_frame.grid(row=6, column=0, sticky="nsew")
@@ -358,19 +372,18 @@ class App(ttk.Frame):
         for w in self.cards.winfo_children():
             w.destroy()
         for i, row in enumerate(settings_rows(r, self.opts)):
-            dim = "" if row.matched else "#888"
-            ttk.Label(self.cards, text=row.label, foreground=dim).grid(row=i, column=0, sticky="w", pady=2)
-            font = ("TkDefaultFont", 13, "bold") if row.matched else ("TkDefaultFont", 10)
-            tk.Label(self.cards, text=row.value, font=font, fg=dim or None).grid(
+            dim = {} if row.matched else {"style": "Dim.TLabel"}
+            ttk.Label(self.cards, text=row.label, **dim).grid(row=i, column=0, sticky="w", pady=2)
+            ttk.Label(self.cards, text=row.value, style="Value.TLabel" if row.matched else "ValueDim.TLabel").grid(
                 row=i, column=1, sticky="e", padx=(16, 8))
-            ttk.Label(self.cards, text=row.hint, foreground="#888").grid(row=i, column=2, sticky="w")
+            ttk.Label(self.cards, text=row.hint, style="Dim.TLabel").grid(row=i, column=2, sticky="w")
         self.cards.grid()
         for n in r.notes:
-            ttk.Label(self.notes_frame, text="• " + n, wraplength=700, foreground="#7a5a00",
+            ttk.Label(self.notes_frame, text="• " + n, wraplength=700, style="Note.TLabel",
                       justify="left").pack(anchor="w")
         if r.moe_layers_on_cpu:
             ttk.Label(self.notes_frame, text="• lms load can't set the MoE slider; set it in LM Studio's load dialog.",
-                      wraplength=700, foreground="#7a5a00").pack(anchor="w")
+                      wraplength=700, style="Note.TLabel").pack(anchor="w")
         self.log_open.set(False)  # the raw log is only needed when something looks wrong
         self._sync_log()
         self.copy_btn.state(["!disabled"])
